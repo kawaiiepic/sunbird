@@ -19,6 +19,9 @@ union Argument {
 }
 
 type GetClass = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type MarshalFlags = unsafe extern "C" fn(
+   *mut c_void, u32, *const c_void, u32, u32, *mut Argument,
+) -> *mut c_void;
 type Marshal = unsafe extern "C" fn(*mut c_void, u32, *mut Argument);
 type Constructor =
    unsafe extern "C" fn(*mut c_void, u32, *mut Argument, *const c_void, u32) -> *mut c_void;
@@ -34,6 +37,7 @@ struct Surfaces {
 static SURFACES: LazyLock<Mutex<Surfaces>> = LazyLock::new(|| Mutex::new(Surfaces::default()));
 static GET_CLASS: OnceLock<GetClass> = OnceLock::new();
 static CONSTRUCTOR: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static MARSHAL_FLAGS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static MARSHAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 pub(crate) fn install() {
@@ -60,16 +64,18 @@ pub(crate) fn install() {
    if GET_CLASS.set(unsafe { std::mem::transmute::<*mut c_void, GetClass>(class.as_ptr()) }).is_err() {
       return;
    }
-   // SAFETY: each detour matches the named C ABI. Install the constructor
-   // hook first, so a failed second hook leaves requests unchanged.
-   unsafe {
-      if attach(
+   // SAFETY: each detour matches the named C ABI and uses its own trampoline.
+   let (legacy, flags) = unsafe {
+      let legacy = attach(
          handle, c"wl_proxy_marshal_array_constructor_versioned",
          construct as *const (), &CONSTRUCTOR,
-      ) {
-         attach(handle, c"wl_proxy_marshal_array", send as *const (), &MARSHAL);
-      }
-   }
+      ) && attach(handle, c"wl_proxy_marshal_array", send as *const (), &MARSHAL);
+      let flags = attach(
+         handle, c"wl_proxy_marshal_array_flags", send_with_flags as *const (), &MARSHAL_FLAGS,
+      );
+      (legacy, flags)
+   };
+   log::info!("wayland popup scale: hooks installed legacy={legacy} flags={flags}");
 }
 
 unsafe fn attach(
@@ -114,6 +120,26 @@ unsafe extern "C" fn send(proxy: *mut c_void, opcode: u32, args: *mut Argument) 
          original(proxy, opcode, args);
          ptr::null_mut()
       });
+   }
+}
+
+unsafe extern "C" fn send_with_flags(
+   proxy: *mut c_void,
+   opcode: u32,
+   interface: *const c_void,
+   version: u32,
+   flags: u32,
+   args: *mut Argument,
+) -> *mut c_void {
+   // SAFETY: the hook publishes the matching trampoline before calling us.
+   let original = unsafe {
+      std::mem::transmute::<*mut c_void, MarshalFlags>(MARSHAL_FLAGS.load(Ordering::Acquire))
+   };
+   // SAFETY: libwayland supplied the proxy and arguments for this request.
+   unsafe {
+      marshal_request(proxy, opcode, args, |args| {
+         original(proxy, opcode, interface, version, flags, args)
+      })
    }
 }
 
@@ -168,7 +194,14 @@ unsafe fn marshal_request(
          && state.fractional.values().any(|&surface| surface == key)
          && state.viewports.values().any(|&surface| surface == key)
       {
-         &raw mut scale
+         // SAFETY: set_buffer_scale has a single signed integer argument.
+         let requested = unsafe { (*args).integer };
+         if requested == 1 {
+            args
+         } else {
+            log::info!("wayland popup scale: replaced buffer scale {requested} with 1");
+            &raw mut scale
+         }
       } else {
          args
       }
