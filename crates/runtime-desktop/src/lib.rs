@@ -95,6 +95,8 @@ mod user_panel;
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;
+#[cfg(target_os = "linux")]
+mod wayland_popup_scale;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 
 use std::{
@@ -421,6 +423,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       require,
    };
 
+   #[cfg(target_os = "linux")]
+   wayland_popup_scale::install();
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
@@ -574,6 +578,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
 
 /// Opens the access gate for testing Discord without the plugin runtime.
 pub fn open_gate_only(home: &Path) -> Result<(), Error> {
+   #[cfg(target_os = "linux")]
+   wayland_popup_scale::install();
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
    let ix = located::LazyIndex::new(&image);
