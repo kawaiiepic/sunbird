@@ -19,6 +19,10 @@ union Argument {
 }
 
 type GetClass = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type GetId = unsafe extern "C" fn(*mut c_void) -> u32;
+type GetDisplay = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type ObjectKey = (usize, u32);
+
 type MarshalFlags = unsafe extern "C" fn(
    *mut c_void, u32, *const c_void, u32, u32, *mut Argument,
 ) -> *mut c_void;
@@ -28,14 +32,14 @@ type Constructor =
 
 #[derive(Default)]
 struct Surfaces {
-   xdg: HashMap<usize, usize>,
-   popups: HashSet<usize>,
-   fractional: HashMap<usize, usize>,
-   viewports: HashMap<usize, usize>,
+   xdg: HashMap<ObjectKey, ObjectKey>,
+   popups: HashSet<ObjectKey>,
+   fractional: HashMap<ObjectKey, ObjectKey>,
+   viewports: HashMap<ObjectKey, ObjectKey>,
 }
 
 static SURFACES: LazyLock<Mutex<Surfaces>> = LazyLock::new(|| Mutex::new(Surfaces::default()));
-static GET_CLASS: OnceLock<GetClass> = OnceLock::new();
+static PROXY_API: OnceLock<(GetClass, GetId, GetDisplay)> = OnceLock::new();
 static CONSTRUCTOR: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static MARSHAL_FLAGS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static MARSHAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -47,7 +51,7 @@ pub(crate) fn install() {
 
    // SAFETY: the library and symbol names are static C strings. Keep the handle
    // open because both the detour and its trampoline live until process exit.
-   let (handle, class) = unsafe {
+   let (handle, class, id, display) = unsafe {
       let handle = libc::dlopen(c"libwayland-client.so.0".as_ptr(), libc::RTLD_NOW);
       if handle.is_null() {
          return;
@@ -55,13 +59,23 @@ pub(crate) fn install() {
       (
          handle,
          libc::dlsym(handle, c"wl_proxy_get_class".as_ptr()),
+         libc::dlsym(handle, c"wl_proxy_get_id".as_ptr()),
+         libc::dlsym(handle, c"wl_proxy_get_display".as_ptr()),
       )
    };
-   let Some(class) = NonNull::new(class) else {
+   if class.is_null() || id.is_null() || display.is_null() {
+      log::warn!("wayland popup scale: missing libwayland proxy metadata symbols");
       return;
+   }
+   // SAFETY: each symbol is non-null and was resolved by its libwayland ABI name.
+   let api = unsafe {
+      (
+         std::mem::transmute::<*mut c_void, GetClass>(class),
+         std::mem::transmute::<*mut c_void, GetId>(id),
+         std::mem::transmute::<*mut c_void, GetDisplay>(display),
+      )
    };
-   // SAFETY: class resolves to libwayland-client's wl_proxy_get_class.
-   if GET_CLASS.set(unsafe { std::mem::transmute::<*mut c_void, GetClass>(class.as_ptr()) }).is_err() {
+   if PROXY_API.set(api).is_err() {
       return;
    }
    // SAFETY: each detour matches the named C ABI and uses its own trampoline.
@@ -156,21 +170,28 @@ unsafe fn marshal_request(
    const GET_VIEWPORT: u32 = 1;
    const SET_BUFFER_SCALE: u32 = 8;
 
-   // SAFETY: Wayland provides a live proxy and a static class name.
-   let class = GET_CLASS.get().map_or(&[][..], |get| unsafe {
-      CStr::from_ptr(get(proxy)).to_bytes()
-   });
+   let Some(&(get_class, get_id, get_display)) = PROXY_API.get() else {
+      return forward(args);
+   };
+   // SAFETY: libwayland supplied a live proxy and its class name is static.
+   let class = unsafe { CStr::from_ptr(get_class(proxy)).to_bytes() };
+   // The Rust backend sends constructors through temporary queue wrappers.
+   // A wrapper shares the original proxy's display and ID, but has a different address.
+   let object_key = |object| {
+      // SAFETY: callers pass a live proxy or a temporary wrapper for a live proxy.
+      unsafe { (get_display(object) as usize, get_id(object)) }
+   };
    let source = match (class, opcode) {
       (b"xdg_wm_base", GET_XDG_SURFACE)
       | (b"wp_fractional_scale_manager_v1", GET_FRACTIONAL_SCALE)
       | (b"wp_viewporter", GET_VIEWPORT) => {
-         // SAFETY: these constructors have signature "no", with the
+         // SAFETY: these constructors have signature "no", with a non-null
          // wl_surface proxy in argument 1 after the new ID placeholder.
-         unsafe { (*args.add(1)).object as usize }
+         Some(object_key(unsafe { (*args.add(1)).object }))
       },
-      _ => 0,
+      _ => None,
    };
-   let key = proxy as usize;
+   let key = object_key(proxy);
    if matches!(
       (class, opcode),
       (b"xdg_surface" | b"wl_surface" | b"wp_fractional_scale_v1" | b"wp_viewport", DESTROY)
@@ -211,15 +232,18 @@ unsafe fn marshal_request(
    let created = forward(args);
    if !created.is_null() {
       let mut state = SURFACES.lock().unwrap_or_else(PoisonError::into_inner);
-      match (class, opcode) {
-         (b"xdg_wm_base", GET_XDG_SURFACE) => { state.xdg.insert(created as usize, source); },
-         (b"wp_fractional_scale_manager_v1", GET_FRACTIONAL_SCALE) => {
-            state.fractional.insert(created as usize, source);
+      let child = object_key(created);
+      match (class, opcode, source) {
+         (b"xdg_wm_base", GET_XDG_SURFACE, Some(surface)) => {
+            state.xdg.insert(child, surface);
          },
-         (b"wp_viewporter", GET_VIEWPORT) => {
-            state.viewports.insert(created as usize, source);
+         (b"wp_fractional_scale_manager_v1", GET_FRACTIONAL_SCALE, Some(surface)) => {
+            state.fractional.insert(child, surface);
          },
-         (b"xdg_surface", GET_POPUP) => {
+         (b"wp_viewporter", GET_VIEWPORT, Some(surface)) => {
+            state.viewports.insert(child, surface);
+         },
+         (b"xdg_surface", GET_POPUP, _) => {
             if let Some(&surface) = state.xdg.get(&key) {
                state.popups.insert(surface);
             }
